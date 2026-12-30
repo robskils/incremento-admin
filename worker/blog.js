@@ -223,14 +223,17 @@ export async function fillTranslations(env, id) {
     try {
       have[lang.code] = await translatePost(env, post, lang);
       done.push(lang.code);
+      /* Persist after EACH language, not once at the end. Five long
+         translations in one invocation can exceed the time limit and the
+         worker gets killed mid-loop; saving per language means a killed run
+         keeps whatever it finished, and the next run (daily cron, or a repeat
+         call) resumes instead of starting over and losing everything. */
+      await env.DB.prepare('UPDATE blog_posts SET translations = ? WHERE id = ?')
+        .bind(JSON.stringify(have), id).run();
     } catch (e) {
       failed[lang.code] = String(e && e.message || e).slice(0, 200);
       console.error('blog: translation', lang.code, e && e.message);
     }
-  }
-  if (done.length) {
-    await env.DB.prepare('UPDATE blog_posts SET translations = ? WHERE id = ?')
-      .bind(JSON.stringify(have), id).run();
   }
   return { done, failed, have: Object.keys(have) };
 }
