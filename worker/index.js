@@ -121,6 +121,32 @@ export default {
       const t = await blog.fillAllTranslations(env);
       if (t.length) console.log('blog translations:', JSON.stringify(t));
     } catch (e) { console.error('blog translations:', e && e.message); }
+
+    /* Last guard: a post written but never pulled through to the live site is a
+       silent failure too (the site's publish Action breaking). Flag anything
+       stuck as 'written' for over 48h - at most once a day, so it nudges
+       without nagging. */
+    try {
+      const cutoff = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+      const stuck = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM blog_posts WHERE status = 'written' AND written_at IS NOT NULL AND written_at < ?"
+      ).bind(cutoff).first();
+      if (stuck && stuck.n > 0) {
+        const today = new Date().toISOString().slice(0, 10);
+        const last = await env.DB.prepare(
+          "SELECT value FROM settings WHERE key = 'blog_last_stuck_alert'"
+        ).first().catch(() => null);
+        if (!last || last.value !== today) {
+          await emailAdmins(env,
+            `Incremento blog: ${stuck.n} post(s) written but not live`,
+            `${stuck.n} post(s) were written but haven't reached incremento.eu after 48 hours - the site's publish step may be stuck. See https://admin.incremento.eu/blog`);
+          await env.DB.prepare(
+            `INSERT INTO settings (key, value) VALUES ('blog_last_stuck_alert', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+          ).bind(today).run();
+        }
+      }
+    } catch (e) { console.error('blog stuck check:', e && e.message); }
   },
 
   async fetch(request, env) {
