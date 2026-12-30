@@ -28,6 +28,7 @@ public/
   proposals.html  → proposals HUB: overview stats + tabs (Proposals list · Proposal Structure · Components · Email template · Branding). Proposal Structure = ordered sections of a proposal doc, each with editable shared_content (feeds every proposal) + guidance; add/remove/reorder; a section can't be deleted while components are attached (warns). Components (formerly "Component Library") now each carry a section_id mapping them into a structure section.
   proposal.html   → full-page proposal editor (?id=N edit, ?enquiry=N AI-draft, blank=new)
   contacts.html   → deduplicated contact list
+  blog.html       → Blog automation: schedule (on/off + day pills + until date), idea queue (add/reorder/delete), "Write next now", Upcoming/Written/Published tabs + live counts
   settings.html   → admin key, editable proposal email template, quick links
   brand.html      → brand assets: logos (light/dark previews + SVG/PNG download), colour swatches (click-copy), guidelines
   brand/          → logo + favicon source files + incremento-brand-pack.zip
@@ -107,6 +108,16 @@ wrangler pages deploy ./public --project-name incremento-admin --branch y --comm
 wrangler deploy                                                              # worker
 wrangler pages deploy ./public --project-name incremento-admin --branch y --commit-dirty=true  # pages (production branch is literally named "y" — without --branch y the deploy lands in Preview and admin.incremento.eu won't update)
 ```
+
+## Blog automation (`worker/blog.js`, admin page `blog.html`)
+One business, one blog. A post goes **idea → written → published**; only the last step belongs to the site repo (this worker has no GitHub token).
+- **Cadence:** cron `0 9 * * *` (daily) but `maybeWrite` only writes on the scheduled days. Schedule lives in `settings.blog_schedule`; `SCHEDULE_DEFAULT = {on:true, days:[2,5], until:''}` = **Tue & Fri = 2/week**. Edit on blog.html (toggle, day pills, until date) via `/api/blog-schedule`.
+- **Write:** `publishNext` writes the top `idea` (ORDER BY sort, id) with Claude (`MODEL = claude-opus-4-8` — same proven id as proposal drafting; the old `claude-opus-5-5` had never actually run), marks it `written`, pings `PAGES_DEPLOY_HOOK` if set, then fills PT/ES/FR/DE translations. One per writing day.
+- **Publish to site:** written posts are served at public `GET /api/blog-posts/feed`-style endpoint (`enquiries.incremento.eu/api/blog-feed`, `{ok, posts}`). The `incremento-site` GitHub Action (cron `17 11 * * *`, `_build/pull_posts.py`) pulls `written`/`published` and commits the pages; `checkLive` then flips them to `published` once the URL is actually live.
+- **Queue never runs dry:** `topUpIdeas(env, min=6, batch=8)` runs every cron day; when ideas < 6 it calls `generateIdeas` (Claude, on-brand `HOUSE_RULES`, dedupes by slug/title) and inserts fresh **ideas** (editable in admin before they're written). So "2/week until told otherwise" is self-sustaining.
+- **Alerts (never fail silently):** on a posting day `scheduled()` emails every `ADMIN_EMAILS` address via `emailAdmins`→`sendViaCloudflare` if the queue was empty (`r.none`), a write failed (`r.error`), or idea-generation failed (`topUp.error`). This is the fix for the blog having shipped nothing for weeks while looking green.
+- **Brand voice:** `HOUSE_RULES` in blog.js — Lisbon agency, Portugal SMB readers, British spelling, single hyphen never em dash, no invented prices/stats/case studies.
+- Deploy: `wrangler deploy` (worker). No pages change needed for blog logic.
 
 ## Related
 - `incremento-site` — the public site that submits to this worker

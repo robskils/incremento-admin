@@ -66,24 +66,59 @@ export default {
      whether today is a writing day, so the rhythm is a setting rather than
      this schedule. */
   async scheduled(event, env, ctx) {
+    const blog = await import('./blog.js');
+
     try {
-      const { checkLive } = await import('./blog.js');
-      const seen = await checkLive(env);
+      const seen = await blog.checkLive(env);
       if (seen.live) console.log('blog: now live', seen.live);
     } catch (e) { console.error('blog checkLive:', e && e.message); }
 
+    /* Keep the queue full so the blog can never quietly run dry - the failure
+       that let it go silent for weeks. Cheap on a normal day; only calls the
+       model when ideas are short, and the fresh ones land as editable ideas. */
     try {
-      const { maybeWrite } = await import('./blog.js');
-      const r = await maybeWrite(env);
+      const up = await blog.topUpIdeas(env);
+      if (up && up.added) console.log('blog topUp:', JSON.stringify(up));
+      if (up && up.error) {
+        console.error('blog topUp error:', up.error);
+        await emailAdmins(env,
+          'Incremento blog: could not refill the idea queue',
+          `The blog tried to generate new ideas and failed:\n\n${up.error}\n\n` +
+          `${up.have} idea(s) left in the queue. If this keeps happening, add some by hand at https://admin.incremento.eu/blog`);
+      }
+    } catch (e) { console.error('blog topUp:', e && e.message); }
+
+    let r = {};
+    try {
+      r = await blog.maybeWrite(env);
       console.log('blog cron:', JSON.stringify(r));
-    } catch (e) { console.error('blog cron:', e && e.message); }
+    } catch (e) {
+      r = { ok: false, error: e && e.message };
+      console.error('blog cron:', e && e.message);
+    }
+
+    /* If today was a posting day and nothing went out, say so - loudly. A
+       silent empty queue is the exact failure this alert exists to catch. */
+    try {
+      if (r && r.none) {
+        await emailAdmins(env,
+          'Incremento blog: nothing posted today (queue empty)',
+          `Today is a scheduled posting day but the idea queue was empty, so no post was written. ` +
+          `The queue normally refills itself, so if you are seeing this the idea generator is failing too.\n\n` +
+          `Add ideas at https://admin.incremento.eu/blog`);
+      } else if (r && r.ok === false && r.error) {
+        await emailAdmins(env,
+          'Incremento blog: a post failed to write',
+          `The blog tried to write today's post and failed:\n\n${r.error}\n\n` +
+          `It stays in the queue and will be retried on the next posting day. See https://admin.incremento.eu/blog`);
+      }
+    } catch (e) { console.error('blog alert:', e && e.message); }
 
     /* Every day, not only on writing days: a language that failed on Tuesday
        is retried on Wednesday rather than waiting until Friday. On a day when
        nothing is missing this does nothing and costs nothing. */
     try {
-      const { fillAllTranslations } = await import('./blog.js');
-      const t = await fillAllTranslations(env);
+      const t = await blog.fillAllTranslations(env);
       if (t.length) console.log('blog translations:', JSON.stringify(t));
     } catch (e) { console.error('blog translations:', e && e.message); }
   },
@@ -1397,6 +1432,21 @@ async function sendViaCloudflare(env, payload) {
     console.error('CF email send error:', detail);
     return { ok: false, status: 502, async text() { return detail; } };
   }
+}
+
+/* Internal alert to Robin (every address in ADMIN_EMAILS). Used by the blog
+   cron so a broken or empty pipeline reaches a person instead of only a log. */
+async function emailAdmins(env, subject, text) {
+  const to = allowedEmails(env);
+  if (!to.length || !env.EMAIL) { console.error('emailAdmins: no recipients or EMAIL binding'); return; }
+  try {
+    await sendViaCloudflare(env, {
+      from: `Incremento Admin <${env.FROM_EMAIL}>`,
+      to,
+      subject,
+      text,
+    });
+  } catch (e) { console.error('emailAdmins send:', e && e.message); }
 }
 
 async function sendEmail(request, env, cors) {

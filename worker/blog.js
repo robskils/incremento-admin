@@ -17,7 +17,7 @@
  * trusting a claim, so the status is the truth.
  */
 
-const MODEL = 'claude-opus-5-5';
+const MODEL = 'claude-opus-4-8';   // the id proven in production here (proposal drafting). 'claude-opus-5-5' had never actually run.
 const SITE  = 'https://incremento.eu';
 const PATH  = '/blog/';
 
@@ -371,6 +371,117 @@ export async function publishNext(env) {
     console.error('blog: could not write', post.id, e && e.message);
     return { ok: false, id: post.id, error: String(e && e.message || e) };
   }
+}
+
+/* ── KEEPING THE QUEUE FULL ────────────────────────────────────────────────
+ * "Make sure we're posting twice a week until I tell you otherwise." A finite
+ * list of ideas runs dry and the blog goes quiet with nobody noticing - which
+ * is exactly what happened here. So the queue refills itself: when it drops
+ * below a few, Claude proposes more on-brand titles and they land as IDEAS,
+ * visible and editable in the admin Blog page before any is written. Nothing
+ * auto-writes here; the normal twice-a-week rhythm still does that, so Robin
+ * keeps a review window on every topic.
+ */
+export async function countIdeas(env) {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM blog_posts WHERE status = 'idea'"
+  ).first().catch(() => null);
+  return row ? Number(row.n) : 0;
+}
+
+/** Ask Claude for fresh, on-brand ideas. Returns [{title, keyword, angle}]. */
+export async function generateIdeas(env, n = 8) {
+  if (!env.ANTHROPIC_API_KEY) throw new Error('No ANTHROPIC_API_KEY');
+
+  const { results } = await env.DB.prepare(
+    'SELECT title FROM blog_posts ORDER BY id DESC LIMIT 200'
+  ).all().catch(() => ({ results: [] }));
+  const taken = (results || []).map(r => r.title).filter(Boolean);
+
+  const prompt = `${HOUSE_RULES}
+
+Propose ${n} new blog post ideas for incremento.eu.
+
+Spread them across what Incremento does: building and rebuilding websites,
+SEO and being found on Google, and practical AI and analytics for a small
+business. Every idea must earn a small Portuguese business owner's click and
+answer a real question they would type into a search box. Favour specific,
+searchable angles over broad think-pieces.
+
+Do NOT repeat any of these existing titles or an obvious synonym of one:
+${taken.map(t => '- ' + t).join('\n') || '(none yet)'}
+
+Return ONLY a JSON array, no other text:
+[{ "title": "the post title", "keyword": "the search phrase it should rank for", "angle": "one sentence on what it argues or helps the reader decide" }]`;
+
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: MODEL, max_tokens: 2000,
+      messages: [{ role: 'user', content: prompt }],
+    }),
+  });
+  if (!res.ok) throw new Error('Anthropic ' + res.status + ' ' + (await res.text()).slice(0, 200));
+
+  const data = await res.json();
+  const text = (data.content || []).map(c => c.text || '').join('').trim();
+  const raw = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  let arr;
+  try { arr = JSON.parse(raw); }
+  catch (e) { throw new Error('Ideas reply was not JSON: ' + raw.slice(0, 160)); }
+  if (!Array.isArray(arr)) throw new Error('Ideas reply was not a list');
+  return arr
+    .filter(x => x && x.title)
+    .map(x => ({
+      title:   String(x.title).slice(0, 200),
+      keyword: String(x.keyword || '').slice(0, 200),
+      angle:   String(x.angle || '').slice(0, 400),
+    }));
+}
+
+/**
+ * Top up the queue when it is short. Called every day from the cron; on a
+ * normal day the queue is deep enough so this does nothing and costs nothing.
+ * Skips any idea whose slug already exists, so a re-run cannot duplicate.
+ */
+export async function topUpIdeas(env, min = 6, batch = 8) {
+  const have = await countIdeas(env);
+  if (have >= min) return { skipped: 'queue is deep enough', have };
+
+  let ideas;
+  try { ideas = await generateIdeas(env, batch); }
+  catch (e) { return { ok: false, error: String(e && e.message || e), have }; }
+
+  const existing = new Set();
+  const { results } = await env.DB.prepare('SELECT slug, title FROM blog_posts')
+    .all().catch(() => ({ results: [] }));
+  for (const r of (results || [])) {
+    if (r.slug)  existing.add(r.slug);
+    if (r.title) existing.add(slugify(r.title));
+  }
+
+  const base = await env.DB.prepare(
+    'SELECT COALESCE(MAX(sort), -1) + 1 AS next FROM blog_posts'
+  ).first();
+  let sort = base ? Number(base.next) : 0;
+  const now = new Date().toISOString();
+  let added = 0;
+  for (const idea of ideas) {
+    const s = slugify(idea.title);
+    if (!s || existing.has(s)) continue;
+    existing.add(s);
+    await env.DB.prepare(
+      `INSERT INTO blog_posts (title, keyword, angle, status, sort, created_at)
+       VALUES (?, ?, ?, 'idea', ?, ?)`
+    ).bind(idea.title, idea.keyword, idea.angle, sort++, now).run();
+    added++;
+  }
+  return { ok: true, added, have: have + added };
 }
 
 /** Is it actually on the web yet? Ask, rather than assume. */
