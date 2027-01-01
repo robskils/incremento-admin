@@ -12,6 +12,7 @@
    ─ POST /p/:token/accept  → client accepts the proposal (no auth)
    ═══════════════════════════════════════════════════════════ */
 
+import { checkForm } from './form-check.js';
 import PostalMime from 'postal-mime';
 
 const PUBLIC_ORIGINS = ['https://incremento.eu', 'https://www.incremento.eu', 'https://incremento.co', 'https://www.incremento.co'];
@@ -1515,6 +1516,11 @@ async function handleEnquiry(request, env, cors) {
   let data;
   try { data = await request.json(); }
   catch { return json({ error: 'Invalid JSON' }, 400, cors); }
+
+  // Bot check (Cloudflare Turnstile, widget "incremento"); the site's js/form-check.js sends the answer.
+  // If Cloudflare itself is down the enquiry still comes in.
+  const c = await checkForm(env, { token: data['cf-turnstile-response'], action: 'contact', hosts: ['incremento.eu', 'www.incremento.eu'], ip: request.headers.get('cf-connecting-ip') });
+  if (c === 'bot') return json({ error: 'check' }, 403, cors);
 
   const { name, email, company, phone, interests = [] } = data;
   const message = (data.message || '').trim();   // message is optional
